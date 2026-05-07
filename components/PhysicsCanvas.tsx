@@ -1,9 +1,7 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { View, StyleSheet } from 'react-native';
+import { StyleSheet, Animated, Easing } from 'react-native';
 import { Image } from 'expo-image';
-import { usePhysics, CoinBody } from '../hooks/usePhysics';
 import { useAccelerometer } from '../hooks/useAccelerometer';
-import { COIN_RADIUS } from '../constants';
 
 interface Props {
   coinCount: number;
@@ -11,114 +9,193 @@ interface Props {
   height: number;
   clearSignal?: number;
   currency?: string;
-  doorOpenRatio?: number; // 0 = closed, 1 = fully open
-  panelHeight?: number;   // height of the collect panel (the "door")
+  panelHeight?: number; // actual measured height of the collect button
 }
 
-const NOTE_W = 68;
-const NOTE_H = 66;
-const MAX_COINS = 200;
+// Wrappers are larger than the visible step so notes overlap heavily,
+// hiding internal padding around the asset.
+const NOTE_W = 92;
+const NOTE_H = 76;
+const STEP_X = 58;   // 34px horizontal overlap
+const STEP_Y = 38;   // 38px vertical overlap (rows stack tightly)
+const PANEL_OFFSET_FALLBACK = 90;
+const MAX_NOTES = 220;
 
-function MoneyNote() {
-  return (
-    <Image 
-      source={require('../assets/money.png')} 
-      style={{ width: '100%', height: '100%' }} 
-      contentFit="contain"
-    />
-  );
+interface NoteItem {
+  id: number;
+  x: number;
+  y: number;
+  translateY: Animated.Value; // for the falling drop
+  opacity: Animated.Value;
 }
 
-export function PhysicsCanvas({ coinCount, width, height, clearSignal, doorOpenRatio = 0, panelHeight = 0 }: Props) {
-  const [coins, setCoins] = useState<CoinBody[]>([]);
-  const prevCoinCount = useRef(-1);
-  const initialised = useRef(false);
+export function PhysicsCanvas({ coinCount, width, height, clearSignal, panelHeight }: Props) {
+  const panelOffset = panelHeight ?? PANEL_OFFSET_FALLBACK;
+  const [notes, setNotes] = useState<NoteItem[]>([]);
+  const notesRef = useRef<NoteItem[]>([]);
+  const prevCoinCountRef = useRef(-1);
+  const initialisedRef = useRef(false);
+  const noteIdRef = useRef(0);
+  const containerTranslateY = useRef(new Animated.Value(0)).current;
 
-  const handleUpdate = useCallback((bodies: CoinBody[]) => {
-    setCoins(bodies.slice());
-  }, []);
+  const colsRef = useRef(0);
+  const startXRef = useRef(0);
 
-  const { addCoin, setGravity, clearCoins, setDoorOpen } = usePhysics({
-    width,
-    height,
-    coinWidth: 34, // Tighter width to allow horizontal overlap
-    coinHeight: 24, // Tighter height to allow vertical overlap
-    onUpdate: handleUpdate,
-    panelHeight,
-  });
-
-  // Sync door open ratio to the physics engine
   useEffect(() => {
-    setDoorOpen(doorOpenRatio);
-  }, [doorOpenRatio, setDoorOpen]);
+    if (width > 0) {
+      const cols = Math.ceil(width / STEP_X) + 1;
+      colsRef.current = cols;
+      startXRef.current = (width - cols * STEP_X) / 2;
+    }
+  }, [width]);
+
+  const getGridPosition = useCallback((idx: number) => {
+    const cols = colsRef.current;
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    return {
+      x: startXRef.current + col * STEP_X,
+      y: height - panelOffset - NOTE_H - row * STEP_Y,
+    };
+  }, [height, panelOffset]);
+
+  const addNote = useCallback(() => {
+    if (notesRef.current.length >= MAX_NOTES) return;
+
+    const idx = notesRef.current.length;
+    const { x, y } = getGridPosition(idx);
+
+    // Drop from well above its target slot
+    const dropDistance = y + NOTE_H + 80;
+    const note: NoteItem = {
+      id: noteIdRef.current++,
+      x,
+      y,
+      translateY: new Animated.Value(-dropDistance),
+      opacity: new Animated.Value(0),
+    };
+
+    notesRef.current = [...notesRef.current, note];
+    setNotes([...notesRef.current]);
+
+    // Fall: slow arc down with slight ease-in, then settle with a small bounce
+    Animated.parallel([
+      Animated.timing(note.opacity, {
+        toValue: 1,
+        duration: 200,
+        useNativeDriver: true,
+      }),
+      Animated.spring(note.translateY, {
+        toValue: 0,
+        useNativeDriver: true,
+        tension: 32,
+        friction: 10,
+      }),
+    ]).start();
+  }, [getGridPosition]);
+
+  const clearAllNotes = useCallback(() => {
+    notesRef.current.forEach((note, i) => {
+      Animated.parallel([
+        Animated.timing(note.translateY, {
+          toValue: height + 200,
+          duration: 450,
+          delay: i * 5,
+          easing: Easing.in(Easing.quad),
+          useNativeDriver: true,
+        }),
+        Animated.timing(note.opacity, {
+          toValue: 0,
+          duration: 450,
+          delay: i * 5,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    });
+    setTimeout(() => {
+      notesRef.current = [];
+      setNotes([]);
+    }, 700);
+  }, [height]);
 
   useEffect(() => {
     if (coinCount < 0 || width === 0) return;
 
-    if (!initialised.current) {
-      const initial = Math.min(coinCount, MAX_COINS);
+    if (!initialisedRef.current) {
+      const initial = Math.min(coinCount, MAX_NOTES);
       for (let i = 0; i < initial; i++) {
-        addCoin();
+        setTimeout(() => addNote(), i * 25);
       }
-      prevCoinCount.current = coinCount;
-      initialised.current = true;
+      prevCoinCountRef.current = coinCount;
+      initialisedRef.current = true;
       return;
     }
 
-    const diff = Math.min(coinCount - prevCoinCount.current, MAX_COINS - coins.length);
+    const diff = coinCount - prevCoinCountRef.current;
     if (diff > 0) {
-      for (let i = 0; i < Math.min(diff, 3); i++) {
-        setTimeout(() => addCoin(), i * 150);
+      const toAdd = Math.min(diff, MAX_NOTES - notesRef.current.length);
+      for (let i = 0; i < Math.min(toAdd, 3); i++) {
+        setTimeout(() => addNote(), i * 150);
       }
     }
-    prevCoinCount.current = coinCount;
+    prevCoinCountRef.current = coinCount;
   }, [coinCount, width]);
 
   useEffect(() => {
     if (clearSignal && clearSignal > 0) {
-      clearCoins();
-      prevCoinCount.current = 0;
-      initialised.current = false;
+      clearAllNotes();
+      prevCoinCountRef.current = 0;
+      initialisedRef.current = false;
     }
   }, [clearSignal]);
 
-  const handleAccelerometer = useCallback((gx: number, gy: number) => {
-    setGravity(gx, gy);
-  }, [setGravity]);
+  const handleAccelerometer = useCallback((gy: number) => {
+    const offset = (gy - 1) * 55;
+    containerTranslateY.setValue(Math.max(-220, Math.min(80, offset)));
+  }, [containerTranslateY]);
 
   useAccelerometer(handleAccelerometer);
 
   return (
-    <View style={{ width, height }}>
-      {coins.map(coin => (
-        <View
-          key={coin.id}
-          pointerEvents="none"
+    <Animated.View
+      style={[styles.container, { width, height, transform: [{ translateY: containerTranslateY }] }]}
+      pointerEvents="none"
+    >
+      {notes.map(note => (
+        <Animated.View
+          key={note.id}
           style={[
             styles.noteWrapper,
             {
-              left: coin.x - NOTE_W / 2,
-              top: coin.y - NOTE_H / 2,
+              left: note.x,
+              top: note.y,
               width: NOTE_W,
               height: NOTE_H,
-              transform: [{ rotate: `${coin.angle}rad` }],
+              opacity: note.opacity,
+              transform: [{ translateY: note.translateY }],
             },
           ]}
         >
-          <MoneyNote />
-        </View>
+          <Image
+            source={require('../assets/money.png')}
+            style={styles.noteImage}
+            contentFit="contain"
+          />
+        </Animated.View>
       ))}
-    </View>
+    </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
+  container: {
+    overflow: 'visible',
+  },
   noteWrapper: {
     position: 'absolute',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.4,
-    shadowRadius: 3,
-    elevation: 4,
+  },
+  noteImage: {
+    width: '100%',
+    height: '100%',
   },
 });

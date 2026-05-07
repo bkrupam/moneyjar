@@ -15,7 +15,7 @@ export function useEarnings(data: AppData | null) {
     const tick = () => {
       const amount = calcEarningsSince(fromMs, data.monthlySalary);
       setEarned(amount);
-      setCoinCount(coinsForAmount(amount));
+      setCoinCount(coinsForAmount(amount, data.monthlySalary));
       setCollectEnabled(canCollect(amount, data.monthlySalary));
     };
 
